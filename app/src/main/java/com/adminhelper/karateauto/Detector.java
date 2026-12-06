@@ -76,8 +76,17 @@ public final class Detector {
  // The bottom solid block's HP indicators are visible in its center. Ice has a crack after hit one.
  static int material(Pixels f,int p){int metal=0,ice=0;int y=390-p;for(int j=14;j<=76;j+=5)for(int x=179;x<=221;x+=6){if(metal(f.rgb(x,y+j)))metal++;}for(int j=26;j<=65;j+=4)for(int x:new int[]{162,166,234,238}){int c=f.rgb(x,y+j);if((c>>16&255)>145&&(c>>8&255)>165&&(c&255)>190&&Math.abs((c>>16&255)-(c&255))<105)ice++;}return metal>=22?2:ice>=17?1:0;}
  static int hp(Pixels f,int p,int kind){int y=390-p;if(kind==2){int n=0;for(int x=179;x<=221;x++)for(int j=58;j<=72;j++){int c=f.rgb(x,y+j);if((c>>16&255)>222&&(c>>8&255)>208&&(c&255)>112&&(c&255)<205)n++;}return n>=20?3:n>=8?2:1;}if(kind==1){int best=0;for(int off=-8;off<=4;off++){int crack=0;for(int j=14;j<=74;j+=2){float x=j<41?193-(j-8)*9f/33:j<50?184+(j-41)*20f/9:204-(j-50)*11f/29;for(int d=-1;d<=1;d++){int c=f.rgb(Math.round(x)+d,y+j+off);if((c>>16&255)>205&&(c>>8&255)>196&&(c&255)>170){crack++;break;}}}best=Math.max(best,crack);}return best>=17?1:2;}return 1;}
+ // Read the status line at y=90..97. The three labels have distinct measured widths.
+ // Use the entire line, including text that extends beyond its rounded background.
+ static int[] buffMeasure(Pixels f){int lo=400,hi=-1,ink=0,cols=0;for(int x=35;x<365;x++){int n=0;for(int y=86;y<=100;y++){int p=f.rgb(x,y);if((p>>16&255)>220&&(p>>8&255)>205&&(p&255)>155)n++;}if(n>=2){lo=Math.min(lo,x);hi=Math.max(hi,x);ink+=n;cols++;}}return new int[]{hi<lo?0:hi-lo+1,ink,cols};}
+ static String buffState(Pixels f){int[] m=buffMeasure(f);int w=m[0];if(w<32||m[1]<38)return "NONE";if((w>=35&&w<=51)||Math.abs(w-82)<=5||Math.abs(w-140)<=6)return "NORMAL";if(Math.abs(w-100)<=8||Math.abs(w-157)<=9||Math.abs(w-193)<=11||Math.abs(w-250)<=13)return "GOD ACTIVE";return "BUFF UNCLEAR";}
  public static Reading analyze(Pixels raw,int previous){
-  Pixels f=align(raw);if(f==null||!game(f))return waitFor("CHECK CAL / MENU");Mark mark=countMark(raw);if(mark==null)return waitFor("HUD WAIT");
+  // Inspect the HUD on the actual located canvas before branch or animation checks.
+  // A valid GOD label must never result in a gesture, even if the trunk is obscured.
+  String buff=buffState(raw);if(buff.equals("GOD ACTIVE")||buff.equals("BUFF UNCLEAR"))return waitFor(buff);
+  Pixels f=align(raw);if(f==null||!game(f))return waitFor("CHECK CAL / MENU");
+  buff=buffState(f);if(buff.equals("GOD ACTIVE")||buff.equals("BUFF UNCLEAR"))return waitFor(buff);
+  Mark mark=countMark(raw);if(mark==null)return waitFor("HUD WAIT");
   List<Stripe> hits=scan(f,LEFT);hits.addAll(scan(f,RIGHT));
   int best=-1,weight=0;
   for(int p=0;p<120;p++){int w=0;for(Stripe s:hits)if(circular(p,phase(s.y))<=3)w+=s.score;if(w>weight){best=p;weight=w;}}
