@@ -11,6 +11,44 @@ public final class Detector {
   public int countDifference(Reading other){if(mark==null||other==null||other.mark==null)return Integer.MAX_VALUE;int n=0;for(int i=0;i<mark.length;i++)n+=Long.bitCount(mark[i]^other.mark[i]);return n;}
   public boolean sameCount(Reading other){return other!=null&&countDifference(other)<=Math.max(6,Math.min(ink,other.ink)/12);}
  }
+
+ // Find the actual canvas in a complete captured screen, not in the manually cropped rectangle.
+ // Coordinates are first measured in a 400-pixel-wide screen proxy.
+ public static final class Bounds {
+  public final int left,top,width,height;
+  Bounds(int l,int t,int w,int h){left=l;top=t;width=w;height=h;}
+ }
+ static final class Blob {int x0=400,x1=-1,y0=-1,y1=-1,n=0;double cx(){return (x0+x1)/2.;}double cy(){return (y0+y1)/2.;}}
+ static List<Blob> redBlobs(Pixels f,int lo,int hi,int top,int bottom){
+  List<Blob> out=new ArrayList<>();Blob b=null;
+  for(int y=top;y<bottom;y++){int n=0,l=400,r=-1;for(int x=lo;x<=hi;x++){if(dist(f.rgb(x,y),228,47,59)<43){n++;l=Math.min(l,x);r=Math.max(r,x);}}
+   if(n>=4){if(b==null||y-b.y1>2){if(b!=null)out.add(b);b=new Blob();b.y0=y;}b.y1=y;b.x0=Math.min(b.x0,l);b.x1=Math.max(b.x1,r);b.n+=n;}
+  }if(b!=null)out.add(b);out.removeIf(q->q.n<80||q.x1-q.x0<14||q.x1-q.x0>53||q.y1-q.y0<14||q.y1-q.y0>49);return out;
+ }
+ public static Bounds locate(Pixels screen,int sw,int sh,int hintTop){
+  int ph=(int)Math.round(sh*400.0/sw);if(ph<500||ph>1300)return null;
+  Pixels f=(x,y)->screen.rgb(Math.max(0,Math.min(sw-1,(int)((x+.5)*sw/400.))),Math.max(0,Math.min(sh-1,(int)((y+.5)*sw/400.))));
+  int hint=(int)Math.round(hintTop*400.0/sw);int from=Math.max(0,hint-100),to=Math.min(ph,hint+170);
+  List<Blob> left=redBlobs(f,0,69,from,to),right=redBlobs(f,330,399,from,to);
+  Bounds best=null;double bestScore=Double.MAX_VALUE;
+  for(Blob l:left)for(Blob r:right){double sx=(r.cx()-l.cx())/350.,cy=(l.cy()+r.cy())/2.,ox=l.cx()-25*sx;
+   if(sx<.83||sx>1.04||Math.abs(l.cy()-r.cy())>4||ox< -4||ox+400*sx>404)continue;
+   double diskSy=(r.y1-r.y0+1)/30.;
+   if(diskSy<.72*sx||diskSy>1.25*sx)continue;
+   int end=-1,run=0;double center=ox+200*sx;
+   int start=Math.max(0,(int)(cy+410*diskSy)),finish=Math.min(ph-1,(int)(cy+550*diskSy));
+   for(int y=start;y<=finish;y++){int good=0;for(int k=-3;k<=3;k++){int x=(int)Math.round(center+k*4*sx);if(trunk(f.rgb(x,y)))good++;}
+    if(good>=4){if(++run>=5)end=y;}else run=0;}
+   if(end<0)continue;double sy=(end+.5-cy)/483.,oy=cy-27*sy;
+   if(sy<.72*sx||sy>1.30*sx||Math.abs(sy-diskSy)>.13*sx||oy< -3||oy+720*sy>ph+6)continue;
+   int L=Math.max(0,(int)Math.round(ox*sw/400.)),T=Math.max(0,(int)Math.round(oy*sw/400.)),R=Math.min(sw,(int)Math.round((ox+400*sx)*sw/400.)),B=Math.min(sh,(int)Math.round((oy+720*sy)*sw/400.));
+   if(R-L<100||B-T<180)continue;
+   Pixels canvas=(x,y)->screen.rgb(L+Math.min(R-L-1,(int)((x+.5)*(R-L)/400.)),T+Math.min(B-T-1,(int)((y+.5)*(B-T)/720.)));
+   Pixels aligned=align(canvas);if(aligned==null||!game(aligned))continue;
+   double quality=Math.abs(oy-hint)+Math.abs(l.cy()-r.cy())*5;
+   if(quality<bestScore){bestScore=quality;best=new Bounds(L,T,R-L,B-T);}
+  }return best;
+ }
  static Reading waitFor(String why){return new Reading(WAIT,0,-1,0,0,0,why,null,0);}
  static int dist(int p,int r,int g,int b){return Math.abs((p>>16&255)-r)+Math.abs((p>>8&255)-g)+Math.abs((p&255)-b);}
  static boolean wood(int p){return Math.min(dist(p,189,113,50),Math.min(dist(p,204,132,62),dist(p,172,100,44)))<48;}
