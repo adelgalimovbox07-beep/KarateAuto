@@ -13,10 +13,17 @@ public class CaptureService extends Service {
   long stamp=im.getTimestamp(),now=SystemClock.uptimeMillis(),ns=System.nanoTime();if(stamp>0&&stamp==lastFrameStamp)return;lastFrameStamp=stamp;long age=stamp>0&&ns>=stamp&&ns-stamp<5_000_000_000L?(ns-stamp)/1_000_000L:0;if(age>100)return;long captured=now-age,seq=++frameSequence;
   Image.Plane p=im.getPlanes()[0];ByteBuffer data=p.getBuffer();int row=p.getRowStride(),pixel=p.getPixelStride();
   Detector.Pixels screen=(x,y)->{int at=y*row+x*pixel;return ((data.get(at)&255)<<16)|((data.get(at+1)&255)<<8)|(data.get(at+2)&255);};
-  Detector.Bounds b=Detector.locate(screen,captureW,captureH,region.top);
   if(lastHint!=region){lastHint=region;stableBounds=null;}
+  Detector.Bounds b=Detector.locate(screen,captureW,captureH,region.top);
+  // A reinforced block can temporarily obscure the bottom edge of the trunk.
+  // Keep the already located canvas while its upper HUD is still in the same position.
+  if(stableBounds!=null){final Detector.Bounds old=stableBounds;
+   Detector.Pixels fixed=(x,y)->screen.rgb(old.left+Math.min(old.width-1,(int)((x+.5)*old.width/400.)),old.top+Math.min(old.height-1,(int)((y+.5)*old.height/720.)));
+   boolean hud=Detector.disk(fixed,0,69)!=null&&Detector.disk(fixed,330,399)!=null;
+   if(hud&&(b==null||(Math.abs(b.left-old.left)<=captureW*.018&&Math.abs(b.top-old.top)<=captureW*.012&&Math.abs(b.width-old.width)<=captureW*.02)))b=old;
+  }
   if(b==null){if(s.region==region)s.publishReading(region,region,Detector.waitFor("HUD NOT FOUND"),captured,seq);return;}
-  if(stableBounds!=null&&Math.abs(b.left-stableBounds.left)<=captureW*.018&&Math.abs(b.top-stableBounds.top)<=captureW*.012&&Math.abs(b.width-stableBounds.width)<=captureW*.02&&Math.abs(b.height-stableBounds.height)<=captureW*.022)b=stableBounds;else stableBounds=b;
+  stableBounds=b;
   final Detector.Bounds box=b;
   AutoService.Region target=new AutoService.Region(b.left,b.top,b.width,b.height,captureW,captureH);
   Detector.Pixels f=(x,y)->screen.rgb(box.left+Math.min(box.width-1,(int)((x+.5)*box.width/400.)),box.top+Math.min(box.height-1,(int)((y+.5)*box.height/720.)));
