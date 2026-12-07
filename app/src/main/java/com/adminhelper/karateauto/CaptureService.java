@@ -2,7 +2,7 @@ package com.adminhelper.karateauto;
 import android.app.*;import android.content.*;import android.content.pm.ServiceInfo;import android.graphics.*;import android.hardware.display.*;import android.media.*;import android.media.projection.*;import android.os.*;import android.util.DisplayMetrics;import android.view.*;import java.nio.ByteBuffer;
 public class CaptureService extends Service {
  static volatile boolean running=false;static volatile int captureW,captureH;
- private MediaProjection projection;private VirtualDisplay display;private ImageReader reader;private HandlerThread worker;private Handler work;private boolean closing=false;private long lastFrameStamp=Long.MIN_VALUE,frameSequence=0;private AutoService.Region lastHint;private Detector.Bounds stableBounds;
+ private MediaProjection projection;private VirtualDisplay display;private ImageReader reader;private HandlerThread worker;private Handler work;private boolean closing=false;private long lastFrameStamp=Long.MIN_VALUE,frameSequence=0;private AutoService.Region lastHint;private Detector.Bounds stableBounds;private long pianoEpoch=-1;private PianoDetector.Tracker pianoTracker=new PianoDetector.Tracker();
  @Override public IBinder onBind(Intent i){return null;}
  @Override public int onStartCommand(Intent i,int flags,int id){if(i!=null&&"STOP".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}if(running)return START_NOT_STICKY;if(i==null||i.getParcelableExtra("data")==null){stopSelf();return START_NOT_STICKY;}
   NotificationManager nm=getSystemService(NotificationManager.class);nm.createNotificationChannel(new NotificationChannel("capture","Захват Karate",NotificationManager.IMPORTANCE_LOW));Intent stop=new Intent(this,CaptureService.class).setAction("STOP");PendingIntent pi=PendingIntent.getService(this,5,stop,PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);Notification n=new Notification.Builder(this,"capture").setContentTitle("Karate Auto").setContentText("Захват экрана активен").setSmallIcon(android.R.drawable.ic_menu_camera).addAction(new Notification.Action.Builder(null,"Остановить",pi).build()).setOngoing(true).build();
@@ -13,6 +13,11 @@ public class CaptureService extends Service {
   long stamp=im.getTimestamp(),now=SystemClock.uptimeMillis(),ns=System.nanoTime();if(stamp>0&&stamp==lastFrameStamp)return;lastFrameStamp=stamp;long age=stamp>0&&ns>=stamp&&ns-stamp<5_000_000_000L?(ns-stamp)/1_000_000L:0;if(age>100)return;long captured=now-age,seq=++frameSequence;
   Image.Plane p=im.getPlanes()[0];ByteBuffer data=p.getBuffer();int row=p.getRowStride(),pixel=p.getPixelStride();
   Detector.Pixels screen=(x,y)->{int at=y*row+x*pixel;return ((data.get(at)&255)<<16)|((data.get(at+1)&255)<<8)|(data.get(at+2)&255);};
+  if(s.pianoMode){long epoch=s.modeSession;if(!s.enabled)return;if(pianoEpoch!=epoch){pianoEpoch=epoch;pianoTracker=new PianoDetector.Tracker();}
+   PianoDetector.Pixels normalized=(x,y)->screen.rgb(region.left+Math.min(region.width-1,(int)((x+.5)*region.width/400.)),region.top+Math.min(region.height-1,(int)((y+.5)*region.height/800.)));
+   PianoDetector.Frame frame=PianoDetector.analyze(normalized);pianoTracker.update(frame,captured);
+   if(s.pianoMode&&s.enabled&&s.modeSession==epoch&&s.region==region)s.piano.publish(new PianoController.Snapshot(region,frame,captured,epoch));return;
+  }
   if(lastHint!=region){lastHint=region;stableBounds=null;}
   Detector.Bounds b=Detector.locate(screen,captureW,captureH,region.top);
   // A reinforced block can temporarily obscure the bottom edge of the trunk.
