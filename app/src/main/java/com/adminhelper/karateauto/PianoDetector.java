@@ -27,8 +27,8 @@ public final class PianoDetector {
     static int countWhite(Pixels f,int x,int y){int n=0;for(int j=-4;j<=4;j+=2)for(int i=-1;i<=1;i++)if(white(f.rgb(x+i,y+j)))n++;return n;}
     // The pause glyph is fixed relative to the four-column playing field in the supplied video.
     static boolean hud(Pixels f){
-        for(int cy=38;cy<=100;cy+=2)for(int cx=28;cx<=38;cx++){
-            if(countWhite(f,cx-5,cy)>=8&&countWhite(f,cx+6,cy)>=8&&countWhite(f,cx,cy)<=4)return true;
+        for(int cy=30;cy<=110;cy+=2)for(int cx=19;cx<=47;cx++){
+            for(int d=4;d<=7;d++)if(countWhite(f,cx-d,cy)>=8&&countWhite(f,cx+d,cy)>=8&&countWhite(f,cx,cy)<=4)return true;
         }return false;
     }
     public static Frame analyze(Pixels f){
