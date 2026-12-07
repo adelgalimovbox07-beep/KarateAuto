@@ -9,7 +9,7 @@ import java.util.*;
 
 /** Runs on the service main thread; capture publishes immutable snapshots. */
 final class PianoController {
-    static final int MAX_AGE=100, CHUNK=24, HOLD_GRACE=40, LATE_Y=620, MAX_TIMED=650;
+    static final int MAX_AGE=100, CHUNK=24, HOLD_GRACE=40, LATE_Y=620, MAX_TIMED=650, JOIN_DELAY=2, LANE_GAP=45;
     static final class Snapshot {
         final AutoService.Region region;final PianoDetector.Frame frame;final long time,session;
         Snapshot(AutoService.Region r,PianoDetector.Frame f,long t,long session){region=r;frame=f;time=t;this.session=session;}
@@ -30,6 +30,7 @@ final class PianoController {
     // Alternate two integer endpoints, only 2 physical pixels apart, so each chunk emits a MOVE.
     static Path holdPath(float from,float to,float y){Path p=path(from,y);p.lineTo(to,y);return p;}
     private void failed(String reason,Collection<Long> attempted,long frameTime){
+        android.util.Log.w("KarateAuto",reason+" frame="+frameTime+" newNotes="+attempted.size()+" holds="+holds.size());
         busy=false;holds.clear();long now=SystemClock.uptimeMillis();
         if(now-lastFailureAt>1000)failures=0;
         lastFailureAt=now;failures++;failure=reason;status=reason;
@@ -40,7 +41,7 @@ final class PianoController {
     private void observe(Snapshot s){
         if(s==null||!s.frame.hud||s==motionFrame)return;
         Snapshot old=motionFrame;motionFrame=s;
-        if(old==null||old.session!=s.session)return;
+        if(old==null||old.session!=s.session){speed=0;return;}
         long dt=s.time-old.time;if(dt<8||dt>120){if(dt>120)speed=0;return;}
         List<Double> samples=new ArrayList<>();
         for(PianoDetector.Note n:s.frame.notes)for(PianoDetector.Note p:old.frame.notes){
@@ -87,6 +88,11 @@ final class PianoController {
         presses.count(now);
         try {
         GestureDescription.Builder builder=new GestureDescription.Builder();int strokes=0;Set<Integer> blocked=new HashSet<>();
+        final boolean joining=!holds.isEmpty();
+        // Android's continuation validator counts every point at t=0, including new pointers.
+        // The first step must therefore contain ONLY the previously held pointers.
+        // New DOWN events begin at a separate key time; all surviving holds end at CHUNK.
+        final int startDelay=joining?JOIN_DELAY:0;
         // Continue every existing pointer in the same gesture, including when tapping another lane.
         Iterator<Hold> it=holds.values().iterator();
         while(it.hasNext()){
@@ -100,7 +106,7 @@ final class PianoController {
         if(fresh&&session==epoch){
             List<PianoDetector.Note> candidates=new ArrayList<>();
             for(PianoDetector.Note n:s.frame.notes){
-                if(played.contains(n.id)||blocked.contains(n.lane)||now-lastLane[n.lane]<65)continue;
+                if(played.contains(n.id)||blocked.contains(n.lane)||now-lastLane[n.lane]<LANE_GAP)continue;
                 // Hit when the note's center (or the long note's head) reaches the screen midpoint.
                 if(n.head()<PianoDetector.LINE-12||targetY(n)<0)continue;
                 candidates.add(n);
@@ -115,22 +121,23 @@ final class PianoController {
                 long duration=hold?holdDuration(n,y,now-s.time):-1;
                 boolean timed=hold&&strokes==0&&candidates.size()==1&&canTimeHold(n,s,duration);
                 boolean continuing=hold&&!timed;
-                GestureDescription.StrokeDescription stroke=new GestureDescription.StrokeDescription(continuing?holdPath(x,x+2,sy):path(x,sy),0,timed?duration:hold?CHUNK:8,continuing);
+                GestureDescription.StrokeDescription stroke=new GestureDescription.StrokeDescription(continuing?holdPath(x,x+2,sy):path(x,sy),startDelay,timed?duration:hold?CHUNK-startDelay:8,continuing);
                 builder.addStroke(stroke);strokes++;blocked.add(n.lane);played.add(n.id);attempted.add(n.id);lastLane[n.lane]=now;
-                if(continuing)holds.put(n.lane,new Hold(n.lane,y,x,sy,now,duration>0?now+duration:-1,stroke));
+                if(continuing)holds.put(n.lane,new Hold(n.lane,y,x,sy,now+startDelay,duration>0?now+startDelay+duration:-1,stroke));
                 if(timed)break;
             }
         }
-        status=!active?(failure.isEmpty()?"PIANO / OFF":failure):!allowed?"APP WAIT":!fresh?"PIANO / HUD OR FRAME WAIT":"PIANO / "+presses.count(now)+"/15 · HOLD "+holds.size()+(failure.isEmpty()?"":" · RETRY "+failures);
+        status=!active?(failure.isEmpty()?"PIANO / OFF":failure):!allowed?"APP WAIT":!fresh?"PIANO / HUD OR FRAME WAIT":"PIANO / "+presses.count(now)+"/"+PianoRateLimiter.LIMIT+" · HOLD "+holds.size()+(failure.isEmpty()?"":" · RETRY "+failures);
         if(strokes==0)return;
         busy=true;
         final long frameTime=s==null?-1:s.time;
+        final String phase=joining?(attempted.isEmpty()?"CONTINUE":"JOIN"):holds.isEmpty()?"TAP/TIMED":"START HOLD";
         try{
             boolean sent=service.dispatchGesture(builder.build(),new AccessibilityService.GestureResultCallback(){
                 @Override public void onCompleted(GestureDescription g){busy=false;failure="";}
-                @Override public void onCancelled(GestureDescription g){failed("GESTURE CANCELLED",attempted,frameTime);}
+                @Override public void onCancelled(GestureDescription g){failed("GESTURE CANCELLED / "+phase,attempted,frameTime);}
             },handler);
-            if(!sent)failed("GESTURE REJECTED",attempted,frameTime);
+            if(!sent)failed("GESTURE REJECTED / "+phase,attempted,frameTime);
         }catch(RuntimeException e){android.util.Log.w("KarateAuto","Piano gesture failed",e);failed("GESTURE ERROR",attempted,frameTime);}
         } catch(RuntimeException e){android.util.Log.w("KarateAuto","Piano gesture construction failed",e);failed("GESTURE BUILD ERROR",attempted,s==null?-1:s.time);}
     }
