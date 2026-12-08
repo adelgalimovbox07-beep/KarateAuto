@@ -22,7 +22,7 @@ final class PianoController {
     private final Map<Integer,Hold> holds=new HashMap<>();private final PianoRateLimiter presses=new PianoRateLimiter();
     private final Set<Long> played=new HashSet<>();private final long[] lastLane=new long[4];
     private GestureDescription.StrokeDescription ribbonStroke;
-    private float ribbonX,ribbonY;private PianoSpecial.Ribbon lastRibbon;
+    private float ribbonX,ribbonY;private int ribbonAnchor=PianoDetector.LINE;private PianoSpecial.Ribbon lastRibbon;
     private long ribbonTime=-1,ribbonSeen=-1,bigLast=-10000,bigFrame=-1;
     private double ribbonVelocity=0;
     private int bigRemaining=-1,bigLeft=-1,bigTop=-1,bigMissing=0;
@@ -65,6 +65,24 @@ final class PianoController {
         if(n.kind==PianoDetector.LONG)y=Math.max(y,n.head());
         return y<=LATE_Y&&y<=n.bottom-8?y:-1;
     }
+    private static boolean belowRibbon(PianoDetector.Note n,PianoSpecial.Ribbon r){
+        return n.top>=r.bottom-24&&n.bottom>r.bottom+35;
+    }
+    private static int targetY(PianoDetector.Note n,PianoSpecial.Ribbon r){
+        if(r==null||!belowRibbon(n,r))return targetY(n);
+        int y=Math.max(PianoDetector.LINE,n.top+12);
+        if(n.kind==PianoDetector.LONG)y=Math.max(y,n.head());
+        return y<=740&&y<=n.bottom-8?y:-1;
+    }
+    private boolean pendingBelow(Snapshot s,PianoSpecial.Ribbon r,long now){
+        for(PianoDetector.Note n:s.frame.notes){
+            if(!belowRibbon(n,r))continue;
+            if(n.head()<PianoDetector.LINE-12||targetY(n,r)<0)continue;
+            // Wait for the pressed animation / next capture before taking ownership of input.
+            if(!played.contains(n.id)||now-lastLane[n.lane]<65)return true;
+        }
+        return false;
+    }
     private long holdDuration(PianoDetector.Note n,int y,long age){
         if(speed<=0||n.top<=6)return -1;
         return Math.max(25,Math.round((y-n.top)/speed)-Math.max(0,age)+8);
@@ -96,29 +114,34 @@ final class PianoController {
             ribbonVelocity=PianoSpecial.ribbonSpeed(lastRibbon,r,s.time-ribbonTime,ribbonVelocity);
             lastRibbon=r;ribbonTime=s.time;ribbonSeen=now;
         }
-        if(ribbonStroke==null&&(r==null||!r.crosses(PianoDetector.LINE)))return r!=null;
+        if(ribbonStroke==null){
+            // Finish the ordinary rows ahead of the slide, even when the colored band is visible.
+            if(r==null||r.bottom<PianoDetector.LINE||pendingBelow(s,r,now))return false;
+            ribbonAnchor=Math.max(PianoDetector.LINE,Math.min(680,r.bottom-14));
+            if(!r.crosses(ribbonAnchor))return false;
+        }
         if(region==null)return false;
         try{
-            int y=PianoDetector.LINE;
+            int y=ribbonAnchor;
             boolean keep=fresh&&r!=null&&r.bottom>=y-12&&r.top<=y+12;
             int target=r==null?-1:r.near(y-(int)Math.round(ribbonVelocity*8));
             if(target<0&&r!=null)target=r.near(y);
             if(target<0)keep=false;
-            if(ribbonStroke==null&&!keep)return r!=null;
+            if(ribbonStroke==null&&!keep)return false;
             float tx=target<0?ribbonX:Math.round(region.left+region.width*target/400f);
             float ty=Math.round(region.top+region.height*y/800f);
             if(service.panelOver(tx,ty))keep=false;
             if(ribbonStroke==null){
                 if(!keep||!presses.acquire(now))return true;
                 ribbonX=tx;ribbonY=ty;
-                float end=tx+2;
+                float end=tx+(tx+2<region.left+region.width?2:-2);
                 ribbonStroke=new GestureDescription.StrokeDescription(holdPath(tx,end,ty),0,CHUNK,true);
                 ribbonX=end;
                 status="PIANO / SLIDE";
                 specialGesture(new GestureDescription.Builder().addStroke(ribbonStroke).build(),"SLIDE START",s.time,()->{});
             }else{
-                if(!keep){tx=ribbonX+2;ty=ribbonY;}
-                if(tx==ribbonX)tx+=2;
+                if(!keep){tx=ribbonX;ty=ribbonY;}
+                if(tx==ribbonX)tx+=tx+2<region.left+region.width?2:-2;
                 Path p=path(ribbonX,ribbonY);p.lineTo(tx,ty);
                 GestureDescription.StrokeDescription next=ribbonStroke.continueStroke(p,0,keep?CHUNK:8,keep);
                 ribbonStroke=keep?next:null;ribbonX=tx;ribbonY=ty;
@@ -136,12 +159,13 @@ final class PianoController {
             return false;
         }
         boolean same=bigLeft==b.left&&Math.abs(bigTop-b.top)<160&&bigMissing<3;
+        if(!same&&b.count<0)return false;
         if(!same){bigRemaining=-1;bigLeft=b.left;bigMissing=0;}
         if(s.time!=bigFrame){
             bigFrame=s.time;bigMissing=0;bigTop=b.top;
             if(b.count>=0&&(!same||bigRemaining<0||b.count<=bigRemaining+1))bigRemaining=b.count;
         }
-        if(!b.ready()||bigRemaining<=0)return true;
+        if(!b.ready()||bigRemaining<=0)return false;
         status="PIANO / REPEAT "+bigRemaining+" · "+presses.count(now)+"/"+PianoRateLimiter.LIMIT;
         if(now-bigLast<50||presses.count(now)>=PianoRateLimiter.LIMIT)return true;
         int y=Math.max(PianoDetector.LINE,b.top+30);
@@ -182,18 +206,22 @@ final class PianoController {
             GestureDescription.StrokeDescription next=h.stroke.continueStroke(holdPath(h.endpoint,end,h.sy),0,keep?CHUNK:8,keep);
             builder.addStroke(next);strokes++;if(keep){h.stroke=next;h.endpoint=end;}else it.remove();
         }
-        if(fresh&&session==epoch&&s.frame.special.ribbon==null&&s.frame.special.big==null){
+        if(fresh&&session==epoch){
+            PianoSpecial.Ribbon r=s.frame.special.ribbon;
+            PianoSpecial.Big b=s.frame.special.big;
             List<PianoDetector.Note> candidates=new ArrayList<>();
             for(PianoDetector.Note n:s.frame.notes){
                 if(played.contains(n.id)||blocked.contains(n.lane)||now-lastLane[n.lane]<LANE_GAP)continue;
+                if(r!=null&&!belowRibbon(n,r))continue;
+                if(b!=null&&(b.count>=0||(bigLeft==b.left&&bigRemaining>=0))&&n.lane*100>=b.left&&n.lane*100<b.left+200&&n.bottom>b.top&&n.top<b.bottom)continue;
                 // Hit when the note's center (or the long note's head) reaches the screen midpoint.
-                if(n.head()<PianoDetector.LINE-12||targetY(n)<0)continue;
+                if(n.head()<PianoDetector.LINE-12||targetY(n,r)<0)continue;
                 candidates.add(n);
             }
             candidates.sort((a,b)->Integer.compare(b.head(),a.head()));
             for(PianoDetector.Note n:candidates){
                 if(presses.count(now)>=PianoRateLimiter.LIMIT||blocked.contains(n.lane))continue;
-                int y=targetY(n);
+                int y=targetY(n,r);
                 float x=Math.round(region.left+region.width*(n.lane+.5f)/4f),sy=Math.round(region.top+region.height*y/800f);
                 if(service.panelOver(x,sy)||!presses.acquire(now))continue;
                 boolean hold=n.kind==PianoDetector.LONG;
