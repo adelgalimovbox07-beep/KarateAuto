@@ -14,9 +14,16 @@ public final class PianoDetector {
         public int head(){return kind==LONG?bottom-75:(top+bottom)/2;}
     }
     public static final class Frame {
-        public final boolean hud; public final List<Note> notes; final boolean[][] blue; final PianoSpecial.Reading special;
+        public final boolean hud; public final List<Note> notes; final boolean[][] blue; final PianoSpecial.Reading special; final int[][] tapRows;
         Frame(boolean hud,List<Note> notes,boolean[][] blue){this(hud,notes,blue,PianoSpecial.EMPTY);}
-        Frame(boolean hud,List<Note> notes,boolean[][] blue,PianoSpecial.Reading special){this.hud=hud;this.notes=notes;this.blue=blue;this.special=special;}
+        Frame(boolean hud,List<Note> notes,boolean[][] blue,PianoSpecial.Reading special){this(hud,notes,blue,special,null);}
+        Frame(boolean hud,List<Note> notes,boolean[][] blue,PianoSpecial.Reading special,int[][] tapRows){this.hud=hud;this.notes=notes;this.blue=blue;this.special=special;this.tapRows=tapRows;}
+        // Independent, unbridged pixel evidence near the actual touch point.
+        boolean tapAt(Note n,int y){
+            if(tapRows==null||y<8||y>=H-8)return false;
+            int hits=0;for(int j=y-6;j<=y+6;j+=3){int k=tapRows[n.lane][j];if(k==n.kind||(n.kind==LONG&&k==BLACK))hits++;}
+            return hits>=3;
+        }
         public boolean blueAt(int lane,int y){return y>=0&&y<H&&blue[lane][y];}
     }
     static int r(int p){return p>>16&255;} static int g(int p){return p>>8&255;} static int b(int p){return p&255;}
@@ -36,7 +43,7 @@ public final class PianoDetector {
         boolean ok=hud(f); List<Note> out=new ArrayList<>(); boolean[][] blues=new boolean[4][H];
         if(!ok)return new Frame(false,out,blues);
         PianoSpecial.Reading special=PianoSpecial.analyze(f);
-        boolean[][] goldRows=new boolean[4][H]; int[][] goldColor=new int[4][H];
+        boolean[][] goldRows=new boolean[4][H]; int[][] goldColor=new int[4][H];int[][] tapRows=new int[4][H];
         for(int lane=0;lane<4;lane++){
             int[] k=new int[H];int[] gy=new int[H];
             for(int y=0;y<H;y++){
@@ -46,6 +53,8 @@ public final class PianoDetector {
                 }
                 gy[y]=bs/4;goldRows[lane][y]=au>=3;goldColor[lane][y]=gy[y];blues[lane][y]=blu>=3;
                 k[y]=au>=3?GOLD:dark>=3?BLACK:grad>=3?LONG:0;
+                int td=0,tg=0,tl=0;for(int x=lane*100+30;x<=lane*100+70;x+=10){int q=f.rgb(x,y);if(black(q))td++;if(gold(q))tg++;if(gradient(q))tl++;}
+                tapRows[lane][y]=td>=3?BLACK:tg>=3?GOLD:tl>=3?LONG:0;
             }
             // Bridge small holes due to particles and the HUD, but not gaps between notes.
             for(int y=1;y<H-1;y++)if(k[y]==0){int end=y;while(end<H&&k[end]==0&&end-y<=10)end++;if(end<H&&end-y<=10&&k[y-1]==k[end])Arrays.fill(k,y,end,k[end]);}
@@ -97,7 +106,7 @@ public final class PianoDetector {
             out.removeIf(n->n.kind==GOLD&&n.top<r.bottom&&n.bottom>r.top&&overlapsRibbon(n,r));
         }
         if(special.big!=null&&special.big.count>=0){PianoSpecial.Big big=special.big;out.removeIf(n->n.lane*100>=big.left&&n.lane*100<big.left+200&&n.bottom>big.top&&n.top<big.bottom);}
-        return new Frame(true,out,blues,special);
+        return new Frame(true,out,blues,special,tapRows);
     }
     private static boolean overlapsRibbon(Note n,PianoSpecial.Ribbon r){
         int samples=0,hit=0;for(int y=Math.max(0,n.top);y<Math.min(H,n.bottom);y+=8){samples++;int x=r.xAt(y);if(x>=0&&Math.abs(x-(n.lane*100+50))<=80)hit++;}
