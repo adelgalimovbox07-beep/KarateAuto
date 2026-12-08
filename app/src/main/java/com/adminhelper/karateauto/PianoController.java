@@ -26,6 +26,7 @@ final class PianoController {
     private long ribbonTime=-1,ribbonSeen=-1,ribbonEnded=-10000,bigLast=-10000,bigFrame=-1;
     private double ribbonVelocity=0;
     private int bigRemaining=-1,bigLeft=-1,bigTop=-1,bigMissing=0;
+    private long lastTapFrame=-1,lastTapComplete=-1;
     private boolean busy;private long session=-1,retryAt=0,lastFailureAt=0,failedFrame=-1;private Snapshot motionFrame;private double speed=0;private int failures=0;private String failure="";String status="PIANO / WAIT";
     PianoController(AutoService service,Handler handler){this.service=service;this.handler=handler;}
     boolean draining(){return busy||!holds.isEmpty()||ribbonStroke!=null;}
@@ -94,6 +95,28 @@ final class PianoController {
         int y=Math.max(PianoDetector.LINE,n.top+12);
         if(n.kind==PianoDetector.LONG)y=Math.max(y,n.head());
         return y<=740&&y<=n.bottom-8?y:-1;
+    }
+    // The safe point must be inside the tile at dispatch, not at capture time.
+    // Validate the corresponding source coordinate against unbridged center pixels.
+    private int safeTapY(PianoDetector.Note n,Snapshot s,PianoSpecial.Ribbon r,boolean handoff,long now,int delay){
+        int nominal=transitionY(n,r,handoff);
+        if(nominal<0)return -1;
+        if(n.kind==PianoDetector.LONG)return nominal; // preserve the tested long-note head behavior
+        long age=Math.max(0,now-s.time);
+        if(age>70)return -1;
+        double v=speed>0?Math.min(4.5,speed):0.7;
+        int shift=(int)Math.round(v*(age+12+delay));
+        int lo=Math.max(n.top+24,Math.max(8,PianoDetector.LINE-shift));
+        int hi=Math.min(n.bottom-24,Math.min(792,(handoff||r!=null?740:LATE_Y)-shift));
+        // Allow a late tap without choosing the leading/trailing edge.
+        if(lo>hi)return -1;
+        int ideal=Math.max(lo,Math.min(hi,Math.max(PianoDetector.LINE-shift,(n.top+n.bottom)/2)));
+        for(int off=0;off<=hi-lo;off+=4){
+            int a=ideal+off,b=ideal-off;
+            if(a<=hi&&s.frame.tapAt(n,a))return a+shift;
+            if(b>=lo&&s.frame.tapAt(n,b))return b+shift;
+        }
+        return -1;
     }
     private long holdDuration(PianoDetector.Note n,int y,long age){
         if(speed<=0||n.top<=6)return -1;
@@ -195,7 +218,7 @@ final class PianoController {
         if(active&&allowed&&s!=null&&s.session==epoch)observe(s);
         if(busy)return;
         boolean fresh=active&&allowed&&s!=null&&s.session==epoch&&s.region==region&&now-s.time<=MAX_AGE&&s.frame.hud;
-        if(session!=epoch&&holds.isEmpty()&&ribbonStroke==null){session=epoch;played.clear();Arrays.fill(lastLane,-10000);if(active){failure="";failures=0;retryAt=0;failedFrame=-1;bigRemaining=-1;bigLeft=-1;bigMissing=0;bigFrame=-1;lastRibbon=null;ribbonTime=-1;ribbonVelocity=0;ribbonEnded=-10000;}}
+        if(session!=epoch&&holds.isEmpty()&&ribbonStroke==null){session=epoch;played.clear();Arrays.fill(lastLane,-10000);if(active){failure="";failures=0;retryAt=0;failedFrame=-1;bigRemaining=-1;bigLeft=-1;bigMissing=0;bigFrame=-1;lastRibbon=null;ribbonTime=-1;ribbonVelocity=0;ribbonEnded=-10000;lastTapFrame=-1;lastTapComplete=-1;}}
         if(now<retryAt&&holds.isEmpty()&&ribbonStroke==null)return;
         if(s!=null&&s.time<=failedFrame&&holds.isEmpty()&&ribbonStroke==null)return;
         if(fresh&&holds.isEmpty()&&ribbonStroke==null&&s.frame.special.ribbon==null&&playBig(s,region,now))return;
@@ -222,12 +245,12 @@ final class PianoController {
             GestureDescription.StrokeDescription next=h.stroke.continueStroke(holdPath(h.endpoint,end,h.sy),0,keep?CHUNK:8,keep);
             builder.addStroke(next);strokes++;if(keep){h.stroke=next;h.endpoint=end;}else it.remove();
         }
-        if(fresh&&session==epoch){
+        if(fresh&&session==epoch&&s.time>lastTapFrame&&s.time>=lastTapComplete){
             PianoSpecial.Ribbon r=s.frame.special.ribbon;
             PianoSpecial.Big b=s.frame.special.big;
             List<PianoDetector.Note> candidates=new ArrayList<>();
             for(PianoDetector.Note n:s.frame.notes){
-                if(played.contains(n.id)||blocked.contains(n.lane)||now-lastLane[n.lane]<LANE_GAP)continue;
+                if(played.contains(n.id))continue;
                 if(r!=null&&!(handoff?outsideRibbon(n,r):belowRibbon(n,r)))continue;
                 if(b!=null&&(b.count>=0||(bigLeft==b.left&&bigRemaining>=0))&&n.lane*100>=b.left&&n.lane*100<b.left+200&&n.bottom>b.top&&n.top<b.bottom)continue;
                 // Hit when the note's center (or the long note's head) reaches the screen midpoint.
@@ -235,9 +258,18 @@ final class PianoController {
                 candidates.add(n);
             }
             candidates.sort((first,second)->Integer.compare(second.head(),first.head()));
+            // Finish the earliest row first, including its second lane; never tap the row above it in this batch.
+            if(!candidates.isEmpty()&&candidates.get(0).kind!=PianoDetector.LONG){
+                int head=candidates.get(0).head();
+                candidates.removeIf(n->n.head()<head-65);
+            }
+            final boolean sequential=strokes==0&&candidates.size()>1&&candidates.stream().allMatch(n->n.kind!=PianoDetector.LONG);
+            int tapIndex=0;
             for(PianoDetector.Note n:candidates){
-                if(presses.count(now)>=PianoRateLimiter.LIMIT||blocked.contains(n.lane))continue;
-                int y=transitionY(n,r,handoff);
+                if(presses.count(now)>=PianoRateLimiter.LIMIT||blocked.contains(n.lane)||now-lastLane[n.lane]<LANE_GAP)continue;
+                int delay=sequential?tapIndex*10:startDelay;
+                int y=safeTapY(n,s,r,handoff,now,delay);
+                if(y<0)continue;
                 float x=Math.round(region.left+region.width*(n.lane+.5f)/4f),sy=Math.round(region.top+region.height*y/800f);
                 // Never place a new pointer on top of the moving slide pointer.
                 if(ribbonStroke!=null&&Math.abs(x-ribbonX)<region.width*.10f&&Math.abs(sy-ribbonY)<region.height*.045f)continue;
@@ -246,8 +278,8 @@ final class PianoController {
                 long duration=hold?holdDuration(n,y,now-s.time):-1;
                 boolean timed=hold&&strokes==0&&!handoff&&candidates.size()==1&&canTimeHold(n,s,duration);
                 boolean continuing=hold&&!timed;
-                GestureDescription.StrokeDescription stroke=new GestureDescription.StrokeDescription(continuing?holdPath(x,x+2,sy):path(x,sy),startDelay,timed?duration:hold?CHUNK-startDelay:8,continuing);
-                builder.addStroke(stroke);strokes++;blocked.add(n.lane);played.add(n.id);attempted.add(n.id);lastLane[n.lane]=now;
+                GestureDescription.StrokeDescription stroke=new GestureDescription.StrokeDescription(continuing?holdPath(x,x+2,sy):path(x,sy),delay,timed?duration:hold?CHUNK-delay:8,continuing);
+                builder.addStroke(stroke);strokes++;blocked.add(n.lane);played.add(n.id);attempted.add(n.id);lastLane[n.lane]=now+delay;tapIndex++;
                 if(continuing)holds.put(n.lane,new Hold(n.lane,y,x,sy,now+startDelay,duration>0?now+startDelay+duration:-1,stroke));
                 if(timed)break;
             }
@@ -256,10 +288,11 @@ final class PianoController {
         if(strokes==0)return;
         busy=true;
         final long frameTime=s==null?-1:s.time;
-        final String phase=slideStrokes>0?(attempted.isEmpty()?"SLIDE":"SLIDE JOIN"):joining?(attempted.isEmpty()?"CONTINUE":"JOIN"):holds.isEmpty()?"TAP/TIMED":"START HOLD";
+        if(!attempted.isEmpty())lastTapFrame=frameTime;
+        final String phase=slideStrokes>0?(attempted.isEmpty()?"SLIDE":"SLIDE JOIN"):joining?(attempted.isEmpty()?"CONTINUE":"JOIN"):holds.isEmpty()?(attempted.size()>1?"DOUBLE":"TAP/TIMED"):"START HOLD";
         try{
             boolean sent=service.dispatchGesture(builder.build(),new AccessibilityService.GestureResultCallback(){
-                @Override public void onCompleted(GestureDescription g){busy=false;failure="";}
+                @Override public void onCompleted(GestureDescription g){busy=false;failure="";if(!attempted.isEmpty())lastTapComplete=SystemClock.uptimeMillis();}
                 @Override public void onCancelled(GestureDescription g){failed("GESTURE CANCELLED / "+phase,attempted,frameTime);}
             },handler);
             if(!sent)failed("GESTURE REJECTED / "+phase,attempted,frameTime);
