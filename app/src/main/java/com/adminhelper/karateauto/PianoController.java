@@ -9,7 +9,7 @@ import java.util.*;
 
 /** Runs on the service main thread; capture publishes immutable snapshots. */
 final class PianoController {
-    static final int MAX_AGE=100, CHUNK=24, HOLD_GRACE=40, LATE_Y=620, MAX_TIMED=650, JOIN_DELAY=2, LANE_GAP=45;
+    static final int MAX_AGE=100, CHUNK=24, HOLD_GRACE=40, LATE_Y=620, MAX_TIMED=650, JOIN_DELAY=2;
     static final class Snapshot {
         final AutoService.Region region;final PianoDetector.Frame frame;final long time,session;
         Snapshot(AutoService.Region r,PianoDetector.Frame f,long t,long session){region=r;frame=f;time=t;this.session=session;}
@@ -23,7 +23,7 @@ final class PianoController {
     private final Set<Long> played=new HashSet<>();private final long[] lastLane=new long[4];
     private GestureDescription.StrokeDescription ribbonStroke;
     private float ribbonX,ribbonY;private int ribbonAnchor=PianoDetector.LINE;private PianoSpecial.Ribbon lastRibbon;
-    private long ribbonTime=-1,ribbonSeen=-1,ribbonEnded=-10000,bigLast=-10000,bigFrame=-1;
+    private long ribbonTime=-1,ribbonSeen=-1,ribbonEnded=-10000,bigFrame=-1;
     private double ribbonVelocity=0;
     private int bigRemaining=-1,bigLeft=-1,bigTop=-1,bigMissing=0;
     private long lastTapFrame=-1,lastTapComplete=-1;
@@ -202,15 +202,16 @@ final class PianoController {
             if(b.count>=0&&(!same||bigRemaining<0||b.count<=bigRemaining+1))bigRemaining=b.count;
         }
         if(!b.ready()||bigRemaining<=0)return false;
-        status="PIANO / REPEAT "+bigRemaining+" · "+presses.count(now)+"/"+PianoRateLimiter.LIMIT;
-        if(now-bigLast<50||presses.count(now)>=PianoRateLimiter.LIMIT)return true;
+        status="PIANO / REPEAT "+bigRemaining+" · "+presses.count(now)+" CPS";
+        // No fixed click interval. Re-evaluate the counter on a fresh capture after the previous gesture.
+        if(s.time<=lastTapFrame||s.time<lastTapComplete)return true;
         int y=Math.max(PianoDetector.LINE,b.top+30);
         if(y>b.bottom-12)y=b.bottom-12;
         float tx=Math.round(region.left+region.width*(b.left+100)/400f);
         float ty=Math.round(region.top+region.height*y/800f);
         if(service.panelOver(tx,ty)||!presses.acquire(now))return true;
-        bigLast=now;
-        specialGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path(tx,ty),0,8)).build(),"REPEAT",s.time,()->{if(bigRemaining>0)bigRemaining--;});
+        lastTapFrame=s.time;
+        specialGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path(tx,ty),0,8)).build(),"REPEAT",s.time,()->{if(bigRemaining>0)bigRemaining--;lastTapComplete=SystemClock.uptimeMillis();});
         return true;
     }
     void pump(boolean active,AutoService.Region region,long epoch,boolean allowed){
@@ -266,7 +267,7 @@ final class PianoController {
             final boolean sequential=strokes==0&&candidates.size()>1&&candidates.stream().allMatch(n->n.kind!=PianoDetector.LONG);
             int tapIndex=0;
             for(PianoDetector.Note n:candidates){
-                if(presses.count(now)>=PianoRateLimiter.LIMIT||blocked.contains(n.lane)||now-lastLane[n.lane]<LANE_GAP)continue;
+                if(blocked.contains(n.lane))continue;
                 int delay=sequential?tapIndex*10:startDelay;
                 int y=safeTapY(n,s,r,handoff,now,delay);
                 if(y<0)continue;
@@ -284,7 +285,7 @@ final class PianoController {
                 if(timed)break;
             }
         }
-        status=!active?(failure.isEmpty()?"PIANO / OFF":failure):!allowed?"APP WAIT":!fresh?"PIANO / HUD OR FRAME WAIT":"PIANO / "+presses.count(now)+"/"+PianoRateLimiter.LIMIT+" · HOLD "+holds.size()+(ribbonStroke!=null?" · SLIDE":now-ribbonEnded<250?" · HANDOFF":"")+(failure.isEmpty()?"":" · RETRY "+failures);
+        status=!active?(failure.isEmpty()?"PIANO / OFF":failure):!allowed?"APP WAIT":!fresh?"PIANO / HUD OR FRAME WAIT":"PIANO / "+presses.count(now)+" CPS · HOLD "+holds.size()+(ribbonStroke!=null?" · SLIDE":now-ribbonEnded<250?" · HANDOFF":"")+(failure.isEmpty()?"":" · RETRY "+failures);
         if(strokes==0)return;
         busy=true;
         final long frameTime=s==null?-1:s.time;
