@@ -21,9 +21,14 @@ final class PianoController {
     volatile Snapshot latest;private final AutoService service;private final Handler handler;
     private final Map<Integer,Hold> holds=new HashMap<>();private final PianoRateLimiter presses=new PianoRateLimiter();
     private final Set<Long> played=new HashSet<>();private final long[] lastLane=new long[4];
+    private GestureDescription.StrokeDescription ribbonStroke;
+    private float ribbonX,ribbonY;private PianoSpecial.Ribbon lastRibbon;
+    private long ribbonTime=-1,ribbonSeen=-1,bigLast=-10000,bigFrame=-1;
+    private double ribbonVelocity=0;
+    private int bigRemaining=-1,bigLeft=-1,bigTop=-1,bigMissing=0;
     private boolean busy;private long session=-1,retryAt=0,lastFailureAt=0,failedFrame=-1;private Snapshot motionFrame;private double speed=0;private int failures=0;private String failure="";String status="PIANO / WAIT";
     PianoController(AutoService service,Handler handler){this.service=service;this.handler=handler;}
-    boolean draining(){return busy||!holds.isEmpty();}
+    boolean draining(){return busy||!holds.isEmpty()||ribbonStroke!=null;}
     void publish(Snapshot s){latest=s;}
     static Path path(float x,float y){Path p=new Path();p.moveTo(x,y);return p;}
     // A stationary continuing stroke can generate no MotionEvents and be cancelled by Android.
@@ -31,7 +36,7 @@ final class PianoController {
     static Path holdPath(float from,float to,float y){Path p=path(from,y);p.lineTo(to,y);return p;}
     private void failed(String reason,Collection<Long> attempted,long frameTime){
         android.util.Log.w("KarateAuto",reason+" frame="+frameTime+" newNotes="+attempted.size()+" holds="+holds.size());
-        busy=false;holds.clear();long now=SystemClock.uptimeMillis();
+        busy=false;holds.clear();ribbonStroke=null;long now=SystemClock.uptimeMillis();
         if(now-lastFailureAt>1000)failures=0;
         lastFailureAt=now;failures++;failure=reason;status=reason;
         failedFrame=frameTime;retryAt=now+8;played.removeAll(attempted);
@@ -76,14 +81,88 @@ final class PianoController {
         }
         return true;
     }
+    private void specialGesture(GestureDescription g,String phase,long frameTime,Runnable completed){
+        busy=true;
+        try{
+            if(!service.dispatchGesture(g,new AccessibilityService.GestureResultCallback(){
+                @Override public void onCompleted(GestureDescription ignored){busy=false;failure="";completed.run();}
+                @Override public void onCancelled(GestureDescription ignored){failed("GESTURE CANCELLED / "+phase,Collections.emptyList(),frameTime);}
+            },handler))failed("GESTURE REJECTED / "+phase,Collections.emptyList(),frameTime);
+        }catch(RuntimeException e){failed("GESTURE ERROR / "+phase,Collections.emptyList(),frameTime);}
+    }
+    private boolean playRibbon(boolean fresh,Snapshot s,AutoService.Region region,long now){
+        PianoSpecial.Ribbon r=fresh?s.frame.special.ribbon:null;
+        if(r!=null&&s.time!=ribbonTime){
+            ribbonVelocity=PianoSpecial.ribbonSpeed(lastRibbon,r,s.time-ribbonTime,ribbonVelocity);
+            lastRibbon=r;ribbonTime=s.time;ribbonSeen=now;
+        }
+        if(ribbonStroke==null&&(r==null||!r.crosses(PianoDetector.LINE)))return r!=null;
+        if(region==null)return false;
+        try{
+            int y=PianoDetector.LINE;
+            boolean keep=fresh&&r!=null&&r.bottom>=y-12&&r.top<=y+12;
+            int target=r==null?-1:r.near(y-(int)Math.round(ribbonVelocity*8));
+            if(target<0&&r!=null)target=r.near(y);
+            if(target<0)keep=false;
+            if(ribbonStroke==null&&!keep)return r!=null;
+            float tx=target<0?ribbonX:Math.round(region.left+region.width*target/400f);
+            float ty=Math.round(region.top+region.height*y/800f);
+            if(service.panelOver(tx,ty))keep=false;
+            if(ribbonStroke==null){
+                if(!keep||!presses.acquire(now))return true;
+                ribbonX=tx;ribbonY=ty;
+                float end=tx+2;
+                ribbonStroke=new GestureDescription.StrokeDescription(holdPath(tx,end,ty),0,CHUNK,true);
+                ribbonX=end;
+                status="PIANO / SLIDE";
+                specialGesture(new GestureDescription.Builder().addStroke(ribbonStroke).build(),"SLIDE START",s.time,()->{});
+            }else{
+                if(!keep){tx=ribbonX+2;ty=ribbonY;}
+                if(tx==ribbonX)tx+=2;
+                Path p=path(ribbonX,ribbonY);p.lineTo(tx,ty);
+                GestureDescription.StrokeDescription next=ribbonStroke.continueStroke(p,0,keep?CHUNK:8,keep);
+                ribbonStroke=keep?next:null;ribbonX=tx;ribbonY=ty;
+                status=keep?"PIANO / SLIDE":"PIANO / SLIDE END";
+                specialGesture(new GestureDescription.Builder().addStroke(next).build(),"SLIDE MOVE",s==null?-1:s.time,()->{});
+            }
+            return true;
+        }catch(RuntimeException e){failed("GESTURE BUILD ERROR / SLIDE",Collections.emptyList(),s==null?-1:s.time);return true;}
+    }
+    private boolean playBig(Snapshot s,AutoService.Region region,long now){
+        PianoSpecial.Big b=s.frame.special.big;
+        if(b==null){
+            if(s.time!=bigFrame){bigFrame=s.time;bigMissing++;}
+            if(bigMissing>=3){bigRemaining=-1;bigLeft=-1;}
+            return false;
+        }
+        boolean same=bigLeft==b.left&&Math.abs(bigTop-b.top)<160&&bigMissing<3;
+        if(!same){bigRemaining=-1;bigLeft=b.left;bigMissing=0;}
+        if(s.time!=bigFrame){
+            bigFrame=s.time;bigMissing=0;bigTop=b.top;
+            if(b.count>=0&&(!same||bigRemaining<0||b.count<=bigRemaining+1))bigRemaining=b.count;
+        }
+        if(!b.ready()||bigRemaining<=0)return true;
+        status="PIANO / REPEAT "+bigRemaining+" · "+presses.count(now)+"/"+PianoRateLimiter.LIMIT;
+        if(now-bigLast<50||presses.count(now)>=PianoRateLimiter.LIMIT)return true;
+        int y=Math.max(PianoDetector.LINE,b.top+30);
+        if(y>b.bottom-12)y=b.bottom-12;
+        float tx=Math.round(region.left+region.width*(b.left+100)/400f);
+        float ty=Math.round(region.top+region.height*y/800f);
+        if(service.panelOver(tx,ty)||!presses.acquire(now))return true;
+        bigLast=now;
+        specialGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path(tx,ty),0,8)).build(),"REPEAT",s.time,()->{if(bigRemaining>0)bigRemaining--;});
+        return true;
+    }
     void pump(boolean active,AutoService.Region region,long epoch,boolean allowed){
         long now=SystemClock.uptimeMillis();Snapshot s=latest;
         if(active&&allowed&&s!=null&&s.session==epoch)observe(s);
         if(busy)return;
         boolean fresh=active&&allowed&&s!=null&&s.session==epoch&&s.region==region&&now-s.time<=MAX_AGE&&s.frame.hud;
-        if(session!=epoch&&holds.isEmpty()){session=epoch;played.clear();Arrays.fill(lastLane,-10000);if(active){failure="";failures=0;retryAt=0;failedFrame=-1;}}
+        if(session!=epoch&&holds.isEmpty()){session=epoch;played.clear();Arrays.fill(lastLane,-10000);if(active){failure="";failures=0;retryAt=0;failedFrame=-1;bigRemaining=-1;bigLeft=-1;bigMissing=0;bigFrame=-1;lastRibbon=null;ribbonTime=-1;ribbonVelocity=0;}}
         if(now<retryAt&&holds.isEmpty())return;
-        if(s!=null&&s.time<=failedFrame&&holds.isEmpty())return;
+        if(s!=null&&s.time<=failedFrame&&holds.isEmpty()&&ribbonStroke==null)return;
+        if(holds.isEmpty()&&(ribbonStroke!=null||(fresh&&s.frame.special.ribbon!=null))){if(playRibbon(fresh,s,region,now))return;}
+        if(fresh&&holds.isEmpty()&&playBig(s,region,now))return;
         List<Long> attempted=new ArrayList<>();
         presses.count(now);
         try {
@@ -103,7 +182,7 @@ final class PianoController {
             GestureDescription.StrokeDescription next=h.stroke.continueStroke(holdPath(h.endpoint,end,h.sy),0,keep?CHUNK:8,keep);
             builder.addStroke(next);strokes++;if(keep){h.stroke=next;h.endpoint=end;}else it.remove();
         }
-        if(fresh&&session==epoch){
+        if(fresh&&session==epoch&&s.frame.special.ribbon==null&&s.frame.special.big==null){
             List<PianoDetector.Note> candidates=new ArrayList<>();
             for(PianoDetector.Note n:s.frame.notes){
                 if(played.contains(n.id)||blocked.contains(n.lane)||now-lastLane[n.lane]<LANE_GAP)continue;
