@@ -218,7 +218,7 @@ final class PianoController {
                 if(n.head()<PianoDetector.LINE-12||targetY(n,r)<0)continue;
                 candidates.add(n);
             }
-            candidates.sort((a,b)->Integer.compare(b.head(),a.head()));
+            candidates.sort((first,second)->Integer.compare(second.head(),first.head()));
             for(PianoDetector.Note n:candidates){
                 if(presses.count(now)>=PianoRateLimiter.LIMIT||blocked.contains(n.lane))continue;
                 int y=targetY(n,r);
