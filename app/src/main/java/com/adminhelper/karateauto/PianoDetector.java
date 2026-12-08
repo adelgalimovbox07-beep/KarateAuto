@@ -14,8 +14,9 @@ public final class PianoDetector {
         public int head(){return kind==LONG?bottom-75:(top+bottom)/2;}
     }
     public static final class Frame {
-        public final boolean hud; public final List<Note> notes; final boolean[][] blue;
-        Frame(boolean hud,List<Note> notes,boolean[][] blue){this.hud=hud;this.notes=notes;this.blue=blue;}
+        public final boolean hud; public final List<Note> notes; final boolean[][] blue; final PianoSpecial.Reading special;
+        Frame(boolean hud,List<Note> notes,boolean[][] blue){this(hud,notes,blue,PianoSpecial.EMPTY);}
+        Frame(boolean hud,List<Note> notes,boolean[][] blue,PianoSpecial.Reading special){this.hud=hud;this.notes=notes;this.blue=blue;this.special=special;}
         public boolean blueAt(int lane,int y){return y>=0&&y<H&&blue[lane][y];}
     }
     static int r(int p){return p>>16&255;} static int g(int p){return p>>8&255;} static int b(int p){return p&255;}
@@ -34,6 +35,8 @@ public final class PianoDetector {
     public static Frame analyze(Pixels f){
         boolean ok=hud(f); List<Note> out=new ArrayList<>(); boolean[][] blues=new boolean[4][H];
         if(!ok)return new Frame(false,out,blues);
+        PianoSpecial.Reading special=PianoSpecial.analyze(f);
+        if(special.ribbon!=null)return new Frame(true,out,blues,special);
         boolean[][] goldRows=new boolean[4][H]; int[][] goldColor=new int[4][H];
         for(int lane=0;lane<4;lane++){
             int[] k=new int[H];int[] gy=new int[H];
@@ -90,7 +93,8 @@ public final class PianoDetector {
             }
         }
         out.removeIf(n->n.bottom<120||n.top>650||n.bottom-n.top<50);
-        return new Frame(true,out,blues);
+        if(special.big!=null&&special.big.count>=0){PianoSpecial.Big big=special.big;out.removeIf(n->n.lane*100>=big.left&&n.lane*100<big.left+200&&n.bottom>big.top&&n.top<big.bottom);}
+        return new Frame(true,out,blues,special);
     }
     static void addSingles(List<Note> out,int lane,int kind,int top,int bottom){
         // Adjacent same-color notes can touch; their standard height is one fourth of the field.
