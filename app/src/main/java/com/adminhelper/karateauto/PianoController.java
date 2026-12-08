@@ -23,7 +23,7 @@ final class PianoController {
     private final Set<Long> played=new HashSet<>();private final long[] lastLane=new long[4];
     private GestureDescription.StrokeDescription ribbonStroke;
     private float ribbonX,ribbonY;private int ribbonAnchor=PianoDetector.LINE;private PianoSpecial.Ribbon lastRibbon;
-    private long ribbonTime=-1,ribbonSeen=-1,bigLast=-10000,bigFrame=-1;
+    private long ribbonTime=-1,ribbonSeen=-1,ribbonEnded=-10000,bigLast=-10000,bigFrame=-1;
     private double ribbonVelocity=0;
     private int bigRemaining=-1,bigLeft=-1,bigTop=-1,bigMissing=0;
     private boolean busy;private long session=-1,retryAt=0,lastFailureAt=0,failedFrame=-1;private Snapshot motionFrame;private double speed=0;private int failures=0;private String failure="";String status="PIANO / WAIT";
@@ -83,6 +83,18 @@ final class PianoController {
         }
         return false;
     }
+    private static boolean aboveRibbon(PianoDetector.Note n,PianoSpecial.Ribbon r){
+        return n.bottom<=r.top+35&&n.top<r.top-30;
+    }
+    private static boolean outsideRibbon(PianoDetector.Note n,PianoSpecial.Ribbon r){
+        return belowRibbon(n,r)||aboveRibbon(n,r);
+    }
+    private static int transitionY(PianoDetector.Note n,PianoSpecial.Ribbon r,boolean handoff){
+        if(!handoff)return targetY(n,r);
+        int y=Math.max(PianoDetector.LINE,n.top+12);
+        if(n.kind==PianoDetector.LONG)y=Math.max(y,n.head());
+        return y<=740&&y<=n.bottom-8?y:-1;
+    }
     private long holdDuration(PianoDetector.Note n,int y,long age){
         if(speed<=0||n.top<=6)return -1;
         return Math.max(25,Math.round((y-n.top)/speed)-Math.max(0,age)+8);
@@ -108,48 +120,49 @@ final class PianoController {
             },handler))failed("GESTURE REJECTED / "+phase,Collections.emptyList(),frameTime);
         }catch(RuntimeException e){failed("GESTURE ERROR / "+phase,Collections.emptyList(),frameTime);}
     }
-    private boolean playRibbon(boolean fresh,Snapshot s,AutoService.Region region,long now){
+    // Append the slide pointer to the SAME Android gesture as ordinary held notes.
+    // Returning a count rather than dispatching here prevents exclusive ownership of input.
+    private int appendRibbon(GestureDescription.Builder builder,boolean fresh,Snapshot s,AutoService.Region region,long now){
         PianoSpecial.Ribbon r=fresh?s.frame.special.ribbon:null;
         if(r!=null&&s.time!=ribbonTime){
             ribbonVelocity=PianoSpecial.ribbonSpeed(lastRibbon,r,s.time-ribbonTime,ribbonVelocity);
             lastRibbon=r;ribbonTime=s.time;ribbonSeen=now;
         }
-        if(ribbonStroke==null){
-            // Finish the ordinary rows ahead of the slide, even when the colored band is visible.
-            if(r==null||r.bottom<PianoDetector.LINE||pendingBelow(s,r,now))return false;
+        boolean starting=ribbonStroke==null;
+        if(starting){
+            // A remnant already below the midpoint is not a new slide.
+            if(r==null||r.top>PianoDetector.LINE+12||r.bottom<PianoDetector.LINE||pendingBelow(s,r,now)
+                    ||!holds.isEmpty()||now-ribbonEnded<120)return 0;
             ribbonAnchor=Math.max(PianoDetector.LINE,Math.min(680,r.bottom-14));
-            if(!r.crosses(ribbonAnchor))return false;
+            if(!r.crosses(ribbonAnchor))return 0;
         }
-        if(region==null)return false;
-        try{
-            int y=ribbonAnchor;
-            boolean keep=fresh&&r!=null&&r.bottom>=y-12&&r.top<=y+12;
-            int target=r==null?-1:r.near(y-(int)Math.round(ribbonVelocity*8));
-            if(target<0&&r!=null)target=r.near(y);
-            if(target<0)keep=false;
-            if(ribbonStroke==null&&!keep)return false;
-            float tx=target<0?ribbonX:Math.round(region.left+region.width*target/400f);
-            float ty=Math.round(region.top+region.height*y/800f);
-            if(service.panelOver(tx,ty))keep=false;
-            if(ribbonStroke==null){
-                if(!keep||!presses.acquire(now))return true;
-                ribbonX=tx;ribbonY=ty;
-                float end=tx+(tx+2<region.left+region.width?2:-2);
-                ribbonStroke=new GestureDescription.StrokeDescription(holdPath(tx,end,ty),0,CHUNK,true);
-                ribbonX=end;
-                status="PIANO / SLIDE";
-                specialGesture(new GestureDescription.Builder().addStroke(ribbonStroke).build(),"SLIDE START",s.time,()->{});
-            }else{
-                if(!keep){tx=ribbonX;ty=ribbonY;}
-                if(tx==ribbonX)tx+=tx+2<region.left+region.width?2:-2;
-                Path p=path(ribbonX,ribbonY);p.lineTo(tx,ty);
-                GestureDescription.StrokeDescription next=ribbonStroke.continueStroke(p,0,keep?CHUNK:8,keep);
-                ribbonStroke=keep?next:null;ribbonX=tx;ribbonY=ty;
-                status=keep?"PIANO / SLIDE":"PIANO / SLIDE END";
-                specialGesture(new GestureDescription.Builder().addStroke(next).build(),"SLIDE MOVE",s==null?-1:s.time,()->{});
-            }
-            return true;
-        }catch(RuntimeException e){failed("GESTURE BUILD ERROR / SLIDE",Collections.emptyList(),s==null?-1:s.time);return true;}
+        if(region==null)return 0;
+        int y=ribbonAnchor;
+        boolean keep=fresh&&r!=null&&r.bottom>=y-12&&r.top<=y+12;
+        int target=r==null?-1:r.near(y-(int)Math.round(ribbonVelocity*8));
+        if(target<0&&r!=null)target=r.near(y);
+        if(target<0)keep=false;
+        if(starting&&!keep)return 0;
+        float tx=target<0?ribbonX:Math.round(region.left+region.width*target/400f);
+        float ty=Math.round(region.top+region.height*y/800f);
+        if(service.panelOver(tx,ty))keep=false;
+        if(starting){
+            if(!keep||!presses.acquire(now))return 0;
+            ribbonY=ty;
+            float end=tx+(tx+2<region.left+region.width?2:-2);
+            ribbonStroke=new GestureDescription.StrokeDescription(holdPath(tx,end,ty),0,CHUNK,true);
+            ribbonX=end;
+            builder.addStroke(ribbonStroke);
+        }else{
+            if(!keep){tx=ribbonX;ty=ribbonY;}
+            if(tx==ribbonX)tx+=tx+2<region.left+region.width?2:-2;
+            Path p=path(ribbonX,ribbonY);p.lineTo(tx,ty);
+            GestureDescription.StrokeDescription next=ribbonStroke.continueStroke(p,0,keep?CHUNK:8,keep);
+            builder.addStroke(next);
+            ribbonStroke=keep?next:null;ribbonX=tx;ribbonY=ty;
+            if(!keep)ribbonEnded=now;
+        }
+        return 1;
     }
     private boolean playBig(Snapshot s,AutoService.Region region,long now){
         PianoSpecial.Big b=s.frame.special.big;
@@ -182,20 +195,23 @@ final class PianoController {
         if(active&&allowed&&s!=null&&s.session==epoch)observe(s);
         if(busy)return;
         boolean fresh=active&&allowed&&s!=null&&s.session==epoch&&s.region==region&&now-s.time<=MAX_AGE&&s.frame.hud;
-        if(session!=epoch&&holds.isEmpty()){session=epoch;played.clear();Arrays.fill(lastLane,-10000);if(active){failure="";failures=0;retryAt=0;failedFrame=-1;bigRemaining=-1;bigLeft=-1;bigMissing=0;bigFrame=-1;lastRibbon=null;ribbonTime=-1;ribbonVelocity=0;}}
-        if(now<retryAt&&holds.isEmpty())return;
+        if(session!=epoch&&holds.isEmpty()&&ribbonStroke==null){session=epoch;played.clear();Arrays.fill(lastLane,-10000);if(active){failure="";failures=0;retryAt=0;failedFrame=-1;bigRemaining=-1;bigLeft=-1;bigMissing=0;bigFrame=-1;lastRibbon=null;ribbonTime=-1;ribbonVelocity=0;ribbonEnded=-10000;}}
+        if(now<retryAt&&holds.isEmpty()&&ribbonStroke==null)return;
         if(s!=null&&s.time<=failedFrame&&holds.isEmpty()&&ribbonStroke==null)return;
-        if(holds.isEmpty()&&(ribbonStroke!=null||(fresh&&s.frame.special.ribbon!=null))){if(playRibbon(fresh,s,region,now))return;}
-        if(fresh&&holds.isEmpty()&&playBig(s,region,now))return;
+        if(fresh&&holds.isEmpty()&&ribbonStroke==null&&s.frame.special.ribbon==null&&playBig(s,region,now))return;
         List<Long> attempted=new ArrayList<>();
         presses.count(now);
         try {
         GestureDescription.Builder builder=new GestureDescription.Builder();int strokes=0;Set<Integer> blocked=new HashSet<>();
-        final boolean joining=!holds.isEmpty();
+        final boolean wasSliding=ribbonStroke!=null;
+        final boolean joining=!holds.isEmpty()||wasSliding;
+        int slideStrokes=appendRibbon(builder,fresh&&session==epoch,s,region,now);
+        strokes+=slideStrokes;
+        final boolean handoff=wasSliding||ribbonStroke!=null||now-ribbonEnded<250;
         // Android's continuation validator counts every point at t=0, including new pointers.
         // The first step must therefore contain ONLY the previously held pointers.
         // New DOWN events begin at a separate key time; all surviving holds end at CHUNK.
-        final int startDelay=joining?JOIN_DELAY:0;
+        final int startDelay=wasSliding&&ribbonStroke==null?10:(joining||slideStrokes>0?JOIN_DELAY:0);
         // Continue every existing pointer in the same gesture, including when tapping another lane.
         Iterator<Hold> it=holds.values().iterator();
         while(it.hasNext()){
@@ -212,21 +228,23 @@ final class PianoController {
             List<PianoDetector.Note> candidates=new ArrayList<>();
             for(PianoDetector.Note n:s.frame.notes){
                 if(played.contains(n.id)||blocked.contains(n.lane)||now-lastLane[n.lane]<LANE_GAP)continue;
-                if(r!=null&&!belowRibbon(n,r))continue;
+                if(r!=null&&!(handoff?outsideRibbon(n,r):belowRibbon(n,r)))continue;
                 if(b!=null&&(b.count>=0||(bigLeft==b.left&&bigRemaining>=0))&&n.lane*100>=b.left&&n.lane*100<b.left+200&&n.bottom>b.top&&n.top<b.bottom)continue;
                 // Hit when the note's center (or the long note's head) reaches the screen midpoint.
-                if(n.head()<PianoDetector.LINE-12||targetY(n,r)<0)continue;
+                if(n.head()<PianoDetector.LINE-12||transitionY(n,r,handoff)<0)continue;
                 candidates.add(n);
             }
             candidates.sort((first,second)->Integer.compare(second.head(),first.head()));
             for(PianoDetector.Note n:candidates){
                 if(presses.count(now)>=PianoRateLimiter.LIMIT||blocked.contains(n.lane))continue;
-                int y=targetY(n,r);
+                int y=transitionY(n,r,handoff);
                 float x=Math.round(region.left+region.width*(n.lane+.5f)/4f),sy=Math.round(region.top+region.height*y/800f);
+                // Never place a new pointer on top of the moving slide pointer.
+                if(ribbonStroke!=null&&Math.abs(x-ribbonX)<region.width*.10f&&Math.abs(sy-ribbonY)<region.height*.045f)continue;
                 if(service.panelOver(x,sy)||!presses.acquire(now))continue;
                 boolean hold=n.kind==PianoDetector.LONG;
                 long duration=hold?holdDuration(n,y,now-s.time):-1;
-                boolean timed=hold&&strokes==0&&candidates.size()==1&&canTimeHold(n,s,duration);
+                boolean timed=hold&&strokes==0&&!handoff&&candidates.size()==1&&canTimeHold(n,s,duration);
                 boolean continuing=hold&&!timed;
                 GestureDescription.StrokeDescription stroke=new GestureDescription.StrokeDescription(continuing?holdPath(x,x+2,sy):path(x,sy),startDelay,timed?duration:hold?CHUNK-startDelay:8,continuing);
                 builder.addStroke(stroke);strokes++;blocked.add(n.lane);played.add(n.id);attempted.add(n.id);lastLane[n.lane]=now;
@@ -234,11 +252,11 @@ final class PianoController {
                 if(timed)break;
             }
         }
-        status=!active?(failure.isEmpty()?"PIANO / OFF":failure):!allowed?"APP WAIT":!fresh?"PIANO / HUD OR FRAME WAIT":"PIANO / "+presses.count(now)+"/"+PianoRateLimiter.LIMIT+" · HOLD "+holds.size()+(failure.isEmpty()?"":" · RETRY "+failures);
+        status=!active?(failure.isEmpty()?"PIANO / OFF":failure):!allowed?"APP WAIT":!fresh?"PIANO / HUD OR FRAME WAIT":"PIANO / "+presses.count(now)+"/"+PianoRateLimiter.LIMIT+" · HOLD "+holds.size()+(ribbonStroke!=null?" · SLIDE":now-ribbonEnded<250?" · HANDOFF":"")+(failure.isEmpty()?"":" · RETRY "+failures);
         if(strokes==0)return;
         busy=true;
         final long frameTime=s==null?-1:s.time;
-        final String phase=joining?(attempted.isEmpty()?"CONTINUE":"JOIN"):holds.isEmpty()?"TAP/TIMED":"START HOLD";
+        final String phase=slideStrokes>0?(attempted.isEmpty()?"SLIDE":"SLIDE JOIN"):joining?(attempted.isEmpty()?"CONTINUE":"JOIN"):holds.isEmpty()?"TAP/TIMED":"START HOLD";
         try{
             boolean sent=service.dispatchGesture(builder.build(),new AccessibilityService.GestureResultCallback(){
                 @Override public void onCompleted(GestureDescription g){busy=false;failure="";}
