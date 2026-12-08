@@ -36,7 +36,6 @@ public final class PianoDetector {
         boolean ok=hud(f); List<Note> out=new ArrayList<>(); boolean[][] blues=new boolean[4][H];
         if(!ok)return new Frame(false,out,blues);
         PianoSpecial.Reading special=PianoSpecial.analyze(f);
-        if(special.ribbon!=null)return new Frame(true,out,blues,special);
         boolean[][] goldRows=new boolean[4][H]; int[][] goldColor=new int[4][H];
         for(int lane=0;lane<4;lane++){
             int[] k=new int[H];int[] gy=new int[H];
@@ -92,9 +91,17 @@ public final class PianoDetector {
                 }
             }
         }
-        out.removeIf(n->n.bottom<120||n.top>650||n.bottom-n.top<50);
+        out.removeIf(n->n.bottom<120||n.top>(special.ribbon==null?650:730)||n.bottom-n.top<50);
+        // A visible ribbon is not yet an active slide. Preserve black notes below it.
+        if(special.ribbon!=null){PianoSpecial.Ribbon r=special.ribbon;
+            out.removeIf(n->n.kind==GOLD&&n.top<r.bottom&&n.bottom>r.top&&overlapsRibbon(n,r));
+        }
         if(special.big!=null&&special.big.count>=0){PianoSpecial.Big big=special.big;out.removeIf(n->n.lane*100>=big.left&&n.lane*100<big.left+200&&n.bottom>big.top&&n.top<big.bottom);}
         return new Frame(true,out,blues,special);
+    }
+    private static boolean overlapsRibbon(Note n,PianoSpecial.Ribbon r){
+        int samples=0,hit=0;for(int y=Math.max(0,n.top);y<Math.min(H,n.bottom);y+=8){samples++;int x=r.xAt(y);if(x>=0&&Math.abs(x-(n.lane*100+50))<=80)hit++;}
+        return samples>0&&hit*3>=samples;
     }
     static void addSingles(List<Note> out,int lane,int kind,int top,int bottom){
         // Adjacent same-color notes can touch; their standard height is one fourth of the field.
